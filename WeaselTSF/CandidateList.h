@@ -69,6 +69,14 @@ class CCandidateList : public ITfIntegratableCandidateListUIElement,
   // void _UpdateOwner();
   HWND _GetActiveWnd();
   HRESULT _UpdateUIElement();
+  // Whether the candidate window should be created and shown. The host may
+  // answer BeginUIElement() with pbShow = FALSE, claiming it draws the
+  // candidate list itself; style/force_show_candidate_window overrides that.
+  bool _ShouldShowCandidateWindow() const;
+  // Install the mouse/scroll callback the panel captures when it is created.
+  void _EnsureUICallback();
+  // Derive the client capabilities that depend on the current composition.
+  void _ApplyRuntimeClientCaps();
 
   // for CCandidateList::EndUI(), after ending composition ||
   // WeaselTSF::_EndUI()
@@ -76,6 +84,9 @@ class CCandidateList : public ITfIntegratableCandidateListUIElement,
   // for CCandidateList::Destroy(), when inputing app exit
   void _DisposeUIWindowAll();
   void _MakeUIWindow();
+  // Create the candidate window unless it already exists or creation failed
+  // for the current composition. Returns true when a window was created.
+  bool _CreateUIWindowIfNeeded();
 
   std::unique_ptr<weasel::UI> _ui;
   DWORD _cRef;
@@ -86,6 +97,15 @@ class CCandidateList : public ITfIntegratableCandidateListUIElement,
 
   BOOL _pbShow;
   bool _uiStarted = false;
+  // TRUE when BeginUIElement() actually registered our UI element, so that
+  // EndUIElement()/UpdateUIElement() may be used with uiid.
+  bool _uiElementRegistered = false;
+  // TRUE when creating the window failed; reset for every composition so that
+  // a failing CreateWindow() is not retried on every keystroke.
+  bool _uiCreateFailed = false;
+  // Last input position, replayed when the window is created on demand.
+  RECT _inputPos = {};
+  bool _hasInputPos = false;
   weasel::UIStyle _style;
   bool _ui_warmed_up = false;
 

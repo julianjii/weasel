@@ -360,6 +360,8 @@ bool GetStyleFieldText(const weasel::UIStyle& style,
     *out = style.paging_on_scroll ? "true" : "false";
   else if (key == "style/click_to_capture")
     *out = style.click_to_capture ? "true" : "false";
+  else if (key == "style/force_show_candidate_window")
+    *out = style.force_show_candidate_window ? "true" : "false";
   else if (key == "style/enhanced_position")
     *out = style.enhanced_position ? "true" : "false";
   else if (key == "style/vertical_auto_reverse")
@@ -417,6 +419,16 @@ bool GetStyleFieldText(const weasel::UIStyle& style,
       case weasel::UIStyle::NONE:
       default:
         *out = "none";
+        break;
+    }
+  } else if (key == "style/fallback_candidate_position") {
+    switch (style.fallback_candidate_position) {
+      case weasel::UIStyle::FALLBACK_POSITION_WINDOW:
+        *out = "window";
+        break;
+      case weasel::UIStyle::FALLBACK_POSITION_CARET:
+      default:
+        *out = "caret";
         break;
     }
   } else if (key == "style/layout/type") {
@@ -506,6 +518,8 @@ bool SetStyleFieldText(weasel::UIStyle& style,
     style.paging_on_scroll = truthy;
   else if (key == "style/click_to_capture")
     style.click_to_capture = truthy;
+  else if (key == "style/force_show_candidate_window")
+    style.force_show_candidate_window = truthy;
   else if (key == "style/enhanced_position")
     style.enhanced_position = truthy;
   else if (key == "style/vertical_auto_reverse")
@@ -545,6 +559,13 @@ bool SetStyleFieldText(weasel::UIStyle& style,
       style.hover_type = weasel::UIStyle::HILITE;
     else
       style.hover_type = weasel::UIStyle::NONE;
+  } else if (key == "style/fallback_candidate_position") {
+    if (value == "window")
+      style.fallback_candidate_position =
+          weasel::UIStyle::FALLBACK_POSITION_WINDOW;
+    else
+      style.fallback_candidate_position =
+          weasel::UIStyle::FALLBACK_POSITION_CARET;
   } else if (key == "style/layout/type") {
     if (value == "horizontal")
       style.layout_type = weasel::UIStyle::LAYOUT_HORIZONTAL;
@@ -696,6 +717,7 @@ bool UIStyleSettings::ApplyStylePatches() {
         key == "style/mark_text" || key == "style/preedit_type" ||
         key == "style/antialias_mode" || key == "style/hover_type" ||
         key == "style/layout/type" || key == "style/layout/align_type" ||
+        key == "style/fallback_candidate_position" ||
         key == "style/color_scheme_dark") {
       if (!api_->customize_string(settings_, key.c_str(), value.c_str()))
         return false;

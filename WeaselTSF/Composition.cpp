@@ -123,8 +123,13 @@ void WeaselTSF::_EndComposition(com_ptr<ITfContext> pContext,
   HRESULT hr;
   com_ptr<ITfComposition> pComposition = _pComposition;
 
-  if (endUI)
+  if (endUI) {
     _cand->EndUI();
+    // The next composition must resolve the fallback anchor again. A commit
+    // that immediately starts a replacement composition must not: the caret may
+    // not be available at that moment and the window would jump.
+    _hasFallbackInputPos = false;
+  }
   if ((pEditSession = new CEndCompositionEditSession(
            this, pContext, pComposition, clear)) != NULL) {
     pContext->RequestEditSession(_tfClientId, pEditSession,
@@ -157,37 +162,24 @@ class CGetTextExtentEditSession : public CEditSession {
 };
 
 STDMETHODIMP CGetTextExtentEditSession::DoEditSession(TfEditCookie ec) {
-  com_ptr<ITfInsertAtSelection> pInsertAtSelection;
-  com_ptr<ITfRange> pRangeComposition;
-  ITfRange* pRange;
   RECT rc;
   BOOL fClipped;
-  TF_SELECTION selection;
-  ULONG nSelection;
+  BOOL positioned = FALSE;
 
-  if (FAILED(_pContext->QueryInterface(IID_ITfInsertAtSelection,
-                                       (LPVOID*)&pInsertAtSelection)))
-    return E_FAIL;
-  if (FAILED(_pContext->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &selection,
-                                     &nSelection)))
-    return E_FAIL;
-
-  if (_pComposition != nullptr && _pComposition->GetRange(&pRange) == S_OK) {
-    pRange->Collapse(ec, TF_ANCHOR_START);
-  } else {
-    // composition end
-    // note: selection.range is always an empty range
-    pRange = selection.range;
-  }
-
-  if ((_pContextView->GetTextExt(ec, pRange, &rc, &fClipped)) == S_OK &&
-      (rc.left != 0 || rc.top != 0)) {
+  // Report the extent of one range as the candidate position. Returns false
+  // when the host cannot provide a usable rectangle for it.
+  const auto try_range = [&](ITfRange* pRange) -> bool {
+    if (pRange == nullptr)
+      return false;
+    if (_pContextView->GetTextExt(ec, pRange, &rc, &fClipped) != S_OK)
+      return false;
+    if (rc.left == 0 && rc.top == 0)
+      return false;
     // get the foreground window pos and check if rc from GetTextExt is out of
     // window
     if (_enhancedPosition) {
-      HWND hwnd;
+      HWND hwnd = GetForegroundWindow();
       RECT rcForegroundWindow;
-      hwnd = GetForegroundWindow();
       ::GetWindowRect(hwnd, &rcForegroundWindow);
 
       if (rc.left < rcForegroundWindow.left ||
@@ -205,6 +197,41 @@ STDMETHODIMP CGetTextExtentEditSession::DoEditSession(TfEditCookie ec) {
       }
     }
     _pTextService->_SetCompositionPosition(rc);
+    return true;
+  };
+
+  // Both ranges are owned references: GetRange()/GetSelection() add a ref.
+  com_ptr<ITfRange> pCompositionRange;
+  ITfRange* pRawCompositionRange = nullptr;
+  if (_pComposition != nullptr &&
+      _pComposition->GetRange(&pRawCompositionRange) == S_OK &&
+      pRawCompositionRange != nullptr) {
+    pCompositionRange.Attach(pRawCompositionRange);
+    pCompositionRange->Collapse(ec, TF_ANCHOR_START);
+  }
+  // A host may implement neither ITfInsertAtSelection nor GetTextExt for the
+  // composition range, but still report the caret range; that is a usable
+  // anchor too, so probe the selection independently.
+  com_ptr<ITfRange> pSelectionRange;
+  TF_SELECTION selection = {};
+  ULONG nSelection = 0;
+  if (_pContext->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &selection,
+                              &nSelection) == S_OK &&
+      selection.range != nullptr)
+    pSelectionRange.Attach(selection.range);
+
+  if (pCompositionRange != nullptr)
+    positioned = try_range(pCompositionRange);
+  // note: selection.range is an empty range at the caret.
+  if (!positioned && pSelectionRange != nullptr &&
+      pSelectionRange != pCompositionRange)
+    positioned = try_range(pSelectionRange);
+
+  if (!positioned) {
+    // Games and other non-TSF-aware hosts often never provide a usable text
+    // extent. The candidate UI is published from the composition position, so
+    // without a fallback the window would never show up at all.
+    _pTextService->_PublishUIWithFallbackPosition(_pContextView);
   }
   return S_OK;
 }
@@ -227,19 +254,17 @@ BOOL WeaselTSF::_UpdateCompositionWindow(com_ptr<ITfContext> pContext) {
   return SUCCEEDED(hr);
 }
 
-void WeaselTSF::_SetCompositionPosition(const RECT& rc) {
+void WeaselTSF::_SetCompositionPosition(const RECT& rc, bool synthetic) {
   /* Test if rect is valid.
-   * If it is invalid during CUAS test, we need to apply CUAS workaround */
-  if (!_fCUASWorkaroundTested) {
+   * If it is invalid during CUAS test, we need to apply CUAS workaround.
+   * A synthetic rect says nothing about the host, so leave the test pending. */
+  if (!_fCUASWorkaroundTested && !synthetic) {
     _fCUASWorkaroundTested = TRUE;
     if (rc.top == rc.bottom) {
       _fCUASWorkaroundEnabled = TRUE;
       return;
     }
   }
-  RECT _rc;
-  _rc.left = _rc.right = rc.left;
-  _rc.top = _rc.bottom = rc.bottom;
   m_client.UpdateInputPosition(rc);
   _cand->UpdateInputPosition(rc);
   _FlushPendingUI();
@@ -252,6 +277,157 @@ void WeaselTSF::_FlushPendingUI() {
   auto status = _pendingUIStatus;
   _hasPendingUI = false;
   _UpdateUI(*context, status);
+}
+
+// Callers that cannot obtain a caret rectangle from the host (games do not
+// implement ITfContextView::GetTextExt) still need the candidate window to be
+// published. Only used when the user forces the candidate window; otherwise a
+// host without a text extent is assumed to draw its own candidate list.
+void WeaselTSF::_PublishUIWithFallbackPosition(ITfContextView* pContextView) {
+  if (!_cand || !_cand->style().force_show_candidate_window)
+    return;
+  RECT rc = {};
+  if (_GetFallbackInputPosition(pContextView, &rc))
+    _SetCompositionPosition(rc, /*synthetic=*/true);
+  else
+    _FlushPendingUI();
+}
+
+namespace {
+// Inset of the window anchor from the edges of the host view, so the fallback
+// window is not glued to the very border of the application.
+constexpr int kWindowAnchorInset = 16;
+// Height of the synthetic caret rect; the rect must not be degenerate.
+constexpr int kFallbackRectHeight = 16;
+
+// Keep the anchor on the monitor it belongs to. The panel clamps again against
+// its own size, but the raw rect is also handed to the server UI and to the
+// fullscreen layouts, which must not receive an off-screen point.
+void ClampToWorkArea(POINT* pPoint) {
+  if (pPoint == nullptr)
+    return;
+  HMONITOR hMonitor = MonitorFromPoint(*pPoint, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO info = {0};
+  info.cbSize = sizeof(MONITORINFO);
+  if (hMonitor == nullptr || !GetMonitorInfo(hMonitor, &info))
+    return;
+  if (pPoint->x < info.rcWork.left)
+    pPoint->x = info.rcWork.left;
+  if (pPoint->x > info.rcWork.right)
+    pPoint->x = info.rcWork.right;
+  if (pPoint->y < info.rcWork.top)
+    pPoint->y = info.rcWork.top;
+  if (pPoint->y > info.rcWork.bottom)
+    pPoint->y = info.rcWork.bottom;
+}
+}  // namespace
+
+bool WeaselTSF::_GetFallbackInputPosition(ITfContextView* pContextView,
+                                          RECT* pRect) {
+  if (pRect == nullptr)
+    return false;
+
+  const weasel::UIStyle::FallbackPositionType policy =
+      _cand ? _cand->style().fallback_candidate_position
+            : weasel::UIStyle::FALLBACK_POSITION_CARET;
+  // Resolve the anchor only once per composition. Recomputing it on every
+  // keystroke made the window follow the mouse and creep down the screen.
+  // The anchor settings may change while composing, so resolve again then.
+  const bool settings_changed =
+      _hasFallbackInputPos && policy != _fallbackPolicy;
+  if (!_hasFallbackInputPos || settings_changed) {
+    com_ptr<ITfContextView> context_view;
+    if (pContextView == nullptr && _pEditSessionContext != nullptr &&
+        SUCCEEDED(_pEditSessionContext->GetActiveView(&context_view)))
+      pContextView = context_view;
+
+    HWND hwnd = nullptr;
+    if (pContextView != nullptr)
+      pContextView->GetWnd(&hwnd);
+    if (hwnd == nullptr)
+      hwnd = ::GetFocus();
+
+    // The view rectangle is the anchor that keeps the candidate window
+    // attached to the host when nothing else is known. Hosts that paint their
+    // own text field often still report it.
+    RECT viewRect = {};
+    bool hasViewRect = false;
+    if (pContextView != nullptr &&
+        SUCCEEDED(pContextView->GetScreenExt(&viewRect)) &&
+        !IsRectEmpty(&viewRect))
+      hasViewRect = true;
+    if (!hasViewRect && hwnd != nullptr && ::GetWindowRect(hwnd, &viewRect) &&
+        !IsRectEmpty(&viewRect))
+      hasViewRect = true;
+
+    POINT pt = {0, 0};
+    bool found = false;
+
+    // Bottom-left corner of the host view. Used by FALLBACK_POSITION_WINDOW and
+    // as the fallback when the host has no caret to report.
+    const auto anchor_to_view = [&]() {
+      if (!hasViewRect)
+        return false;
+      pt.x = viewRect.left + kWindowAnchorInset;
+      pt.y = viewRect.bottom - kWindowAnchorInset;
+      return true;
+    };
+
+    if (policy == weasel::UIStyle::FALLBACK_POSITION_WINDOW) {
+      found = anchor_to_view();
+    } else {
+      // GetCaretPos() only reports the caret of the calling thread, while
+      // hosts that take IME input through a hidden edit control often let
+      // another thread own it: ask that thread's GUI info for the caret.
+      const auto try_caret_of_thread = [&](DWORD thread_id) -> bool {
+        if (thread_id == 0)
+          return false;
+        GUITHREADINFO gui_info = {0};
+        gui_info.cbSize = sizeof(GUITHREADINFO);
+        if (!::GetGUIThreadInfo(thread_id, &gui_info) ||
+            gui_info.hwndCaret == nullptr || IsRectEmpty(&gui_info.rcCaret))
+          return false;
+        // rcCaret is in client coordinates of the window owning the caret.
+        POINT caret = {gui_info.rcCaret.left, gui_info.rcCaret.bottom};
+        if (!::ClientToScreen(gui_info.hwndCaret, &caret))
+          return false;
+        pt = caret;
+        return true;
+      };
+      DWORD host_thread = 0;
+      if (hwnd != nullptr)
+        host_thread = ::GetWindowThreadProcessId(hwnd, nullptr);
+      found = try_caret_of_thread(host_thread) ||
+              try_caret_of_thread(::GetCurrentThreadId());
+      if (!found) {
+        // No caret at all (games and other hosts that draw their own text
+        // field): stay inside the host view instead of following the mouse,
+        // whose position has nothing to do with the input box.
+        found = anchor_to_view();
+      }
+    }
+
+    // Remember the settings the anchor was resolved with, even when the host
+    // reported nothing: retrying on every keystroke would move the window
+    // around while the caret is not available yet.
+    _fallbackPolicy = policy;
+
+    if (found) {
+      ClampToWorkArea(&pt);
+      _fallbackInputPos = pt;
+      _hasFallbackInputPos = true;
+    } else if (!_hasFallbackInputPos) {
+      return false;
+    }
+    // Otherwise keep the previously resolved anchor: a transient failure must
+    // not drop or move the candidate window.
+  }
+
+  pRect->left = _fallbackInputPos.x;
+  pRect->right = _fallbackInputPos.x;
+  pRect->top = _fallbackInputPos.y;
+  pRect->bottom = _fallbackInputPos.y + kFallbackRectHeight;
+  return true;
 }
 
 /* Inline Preedit */
@@ -432,6 +608,7 @@ void WeaselTSF::_AbortComposition(bool clear) {
     // End the candidate UI even when the composition pointer is already gone.
     _cand->EndUI();
   }
+  _hasFallbackInputPos = false;
   _committed = TRUE;
   _cand->Destroy();
 }

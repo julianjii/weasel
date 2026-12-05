@@ -121,10 +121,16 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   BOOL _IsComposing();
   BOOL _IsCurrentComposition(ITfComposition* pComposition);
   void _SetComposition(com_ptr<ITfComposition> pComposition);
-  void _SetCompositionPosition(const RECT& rc);
+  // Publish the candidate position. synthetic marks a rect that was not
+  // reported by the host (see _PublishUIWithFallbackPosition()).
+  void _SetCompositionPosition(const RECT& rc, bool synthetic = false);
   BOOL _UpdateCompositionWindow(com_ptr<ITfContext> pContext);
   // Publish UI data after the composition position has been updated.
   void _FlushPendingUI();
+  // Publish UI data at a fallback position when the host provides no text
+  // extent. No-op unless style/force_show_candidate_window is enabled.
+  void _PublishUIWithFallbackPosition(ITfContextView* pContextView = nullptr);
+  bool _GetFallbackInputPosition(ITfContextView* pContextView, RECT* pRect);
   void _FinalizeComposition();
   void _AbortComposition(bool clear = true);
 
@@ -241,4 +247,11 @@ class WeaselTSF : public ITfTextInputProcessorEx,
   std::shared_ptr<weasel::Context> _pendingUIContext;
   weasel::Status _pendingUIStatus;
   bool _hasPendingUI = false;
+  // Last known input position, used when the host gives no text extent.
+  POINT _fallbackInputPos = {0, 0};
+  bool _hasFallbackInputPos = false;
+  // Anchor settings the cached position was resolved with, so that changing
+  // them while composing re-resolves the anchor.
+  weasel::UIStyle::FallbackPositionType _fallbackPolicy =
+      weasel::UIStyle::FALLBACK_POSITION_CARET;
 };

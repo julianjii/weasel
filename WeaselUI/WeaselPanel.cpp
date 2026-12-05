@@ -926,6 +926,9 @@ void WeaselPanel::_Reposition(bool adj) {
                ? m_layout->offsetY
                : (m_layout->offsetY / 2);
   }
+  // A stale or unreachable input position must not push the window off screen.
+  if (y > rcWorkArea.bottom)
+    y = rcWorkArea.bottom;
   if (y < rcWorkArea.top)
     y = rcWorkArea.top;
   m_inputPos.bottom = y;

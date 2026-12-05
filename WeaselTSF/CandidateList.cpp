@@ -199,23 +199,35 @@ STDMETHODIMP CCandidateList::FinalizeExactCompositionString() {
 }
 
 void CCandidateList::UpdateUI(const Context& ctx, const Status& status) {
-  if (_ui->style().inline_preedit) {
-    _ui->style().client_caps |= weasel::INLINE_PREEDIT_CAPABLE;
-  } else {
-    _ui->style().client_caps &= ~weasel::INLINE_PREEDIT_CAPABLE;
-  }
+  const bool show = status.composing && _ShouldShowCandidateWindow();
+  // Create the window before publishing data: a freshly created panel has no
+  // layout yet, so a position published while no window existed was dropped.
+  // The host may have refused the window when this composition started, or the
+  // option may have been enabled just now: create the window on demand.
+  const bool window_created =
+      show && (_uiStarted || _style.force_show_candidate_window) &&
+      _CreateUIWindowIfNeeded();
+
+  // Creation already derives the caps; recompute them only otherwise.
+  if (!window_created)
+    _ApplyRuntimeClientCaps();
 
   /// In UWP, candidate window will only be shown
   /// if it is owned by active view window
   //_UpdateOwner();
   _ui->Update(ctx, status);
+  if (window_created) {
+    // UI::Update() is a no-op when ctx/status did not change, and the panel
+    // ignores positions until it has a layout: lay it out and replay the last
+    // known input position now.
+    _ui->Refresh();
+    if (_hasInputPos)
+      _ui->UpdateInputPosition(_inputPos);
+  }
   if (_uiStarted)
     _UpdateUIElement();
 
-  if (status.composing)
-    Show(_pbShow);
-  else
-    Show(FALSE);
+  Show(show);
 }
 
 void CCandidateList::UpdateStyle(const UIStyle& sty) {
@@ -223,6 +235,10 @@ void CCandidateList::UpdateStyle(const UIStyle& sty) {
 }
 
 void CCandidateList::UpdateInputPosition(RECT const& rc) {
+  // Remember it: a window created on demand has to be placed at the position
+  // published while it did not exist yet.
+  _inputPos = rc;
+  _hasInputPos = true;
   _ui->UpdateInputPosition(rc);
 }
 
@@ -269,6 +285,10 @@ HWND CCandidateList::_GetActiveWnd() {
 HRESULT CCandidateList::_UpdateUIElement() {
   HRESULT hr = S_OK;
 
+  // uiid is only valid after a successful BeginUIElement().
+  if (!_uiElementRegistered)
+    return S_OK;
+
   com_ptr<ITfUIElementMgr> pUIElementMgr;
   com_ptr<ITfThreadMgr> pThreadMgr = _tsf->_GetThreadMgr();
   if (nullptr == pThreadMgr) {
@@ -283,36 +303,48 @@ HRESULT CCandidateList::_UpdateUIElement() {
   return S_OK;
 }
 
+bool CCandidateList::_ShouldShowCandidateWindow() const {
+  if (_pbShow)
+    return true;
+  // Some games set pbShow = FALSE in BeginUIElement() to tell the TSF that
+  // they paint the candidate list themselves, then never paint anything.
+  // style/force_show_candidate_window makes us draw it anyway.
+  return _style.force_show_candidate_window;
+}
+
 void CCandidateList::StartUI() {
   if (_uiStarted)
     return;
 
-  com_ptr<ITfThreadMgr> pThreadMgr = _tsf->_GetThreadMgr();
-  if (!pThreadMgr) {
-    return;
-  }
+  // Every composition may try to create the window again.
+  _uiCreateFailed = false;
+
+  const bool force_show = _style.force_show_candidate_window;
 
   com_ptr<ITfUIElementMgr> pUIElementMgr;
-  auto hr = pThreadMgr->QueryInterface(&pUIElementMgr);
-  if (FAILED(hr))
-    return;
+  com_ptr<ITfThreadMgr> pThreadMgr = _tsf->_GetThreadMgr();
+  if (pThreadMgr)
+    pThreadMgr->QueryInterface(&pUIElementMgr);
 
-  if (pUIElementMgr == NULL) {
-    return;
+  // Register our candidate UI element with the TSF manager. Hosts that do not
+  // expose ITfUIElementMgr (some games) or that refuse the element leave us
+  // without a UI element; with style/force_show_candidate_window we create and
+  // paint the candidate window ourselves even then.
+  bool registered = false;
+  if (pUIElementMgr != nullptr) {
+    HRESULT hr = pUIElementMgr->BeginUIElement(this, &_pbShow, &uiid);
+    registered = SUCCEEDED(hr);
   }
-
-  if (!_ui->uiCallback())
-    _ui->SetUICallBack([this](size_t* const sel, size_t* const hov,
-                              bool* const next, bool* const scroll_next) {
-      _tsf->HandleUICallback(sel, hov, next, scroll_next);
-    });
-  if (FAILED(pUIElementMgr->BeginUIElement(this, &_pbShow, &uiid)))
+  if (!registered && !force_show)
     return;
+
+  _EnsureUICallback();
   _uiStarted = true;
+  _uiElementRegistered = registered;
   // pUIElementMgr->UpdateUIElement(uiid);
-  if (_pbShow) {
-    _ui->style() = _style;
-    _MakeUIWindow();
+  if (_ShouldShowCandidateWindow()) {
+    // _CreateUIWindowIfNeeded() applies _style to the panel.
+    _CreateUIWindowIfNeeded();
     if (!_ui_warmed_up && _ui->hwnd() != nullptr) {
       // Warm up render resources before first visible paint in TSF path.
       _ui->Refresh();
@@ -323,19 +355,21 @@ void CCandidateList::StartUI() {
 }
 
 void CCandidateList::EndUI() {
-  if (!_uiStarted)
-    return;
-
-  com_ptr<ITfThreadMgr> pThreadMgr = _tsf->_GetThreadMgr();
-  if (pThreadMgr) {
-    com_ptr<ITfUIElementMgr> emgr;
-    auto hr = pThreadMgr->QueryInterface(&emgr);
-    if (FAILED(hr))
-      return;
-    if (emgr != NULL)
-      emgr->EndUIElement(uiid);
+  if (_uiElementRegistered) {
+    _uiElementRegistered = false;
+    com_ptr<ITfThreadMgr> pThreadMgr = _tsf->_GetThreadMgr();
+    if (pThreadMgr) {
+      com_ptr<ITfUIElementMgr> emgr;
+      if (SUCCEEDED(pThreadMgr->QueryInterface(&emgr)) && emgr != NULL)
+        emgr->EndUIElement(uiid);
+    }
   }
   _uiStarted = false;
+  _uiCreateFailed = false;
+  // A new composition (or a new host) must not inherit the previous anchor.
+  _hasInputPos = false;
+  // The window may have been created on demand while the UI element was never
+  // registered, so it cannot be guarded by _uiStarted here.
   _DisposeUIWindow();
 }
 
@@ -364,6 +398,42 @@ void CCandidateList::_DisposeUIWindowAll() {
 void CCandidateList::_MakeUIWindow() {
   HWND p = _GetActiveWnd();
   _ui->Create(p);
+}
+
+bool CCandidateList::_CreateUIWindowIfNeeded() {
+  if (_ui->hwnd() != nullptr)
+    return false;
+  if (_uiCreateFailed)
+    return false;
+  // The panel copies the callback when it is created.
+  _EnsureUICallback();
+  _ui->style() = _style;
+  // _style only carries what the server sent: derive the capabilities that
+  // depend on the current composition again instead of trusting them.
+  _ApplyRuntimeClientCaps();
+  _MakeUIWindow();
+  if (_ui->hwnd() == nullptr) {
+    // Do not retry on every keystroke for the rest of this composition.
+    _uiCreateFailed = true;
+    return false;
+  }
+  return true;
+}
+
+void CCandidateList::_ApplyRuntimeClientCaps() {
+  if (_ui->style().inline_preedit) {
+    _ui->style().client_caps |= weasel::INLINE_PREEDIT_CAPABLE;
+  } else {
+    _ui->style().client_caps &= ~weasel::INLINE_PREEDIT_CAPABLE;
+  }
+}
+
+void CCandidateList::_EnsureUICallback() {
+  if (!_ui->uiCallback())
+    _ui->SetUICallBack([this](size_t* const sel, size_t* const hov,
+                              bool* const next, bool* const scroll_next) {
+      _tsf->HandleUICallback(sel, hov, next, scroll_next);
+    });
 }
 
 void WeaselTSF::_UpdateUI(const Context& ctx, const Status& status) {

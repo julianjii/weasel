@@ -35,6 +35,8 @@ jobs:
   build:
     needs: lint
     runs-on: windows-2022
+    permissions:
+      contents: write
     env:
       boost_version: 1.84.0
       BOOST_ROOT: ${{ github.workspace }}\deps\boost_1_84_0
@@ -177,24 +179,36 @@ jobs:
 
       # Release-only steps (run on tags or master)
       - name: Extract changelog
-        if: ${{ github.repository == 'rime/weasel' && startsWith(github.ref, 'refs/tags/') && matrix.variant == 'msbuild' }}
+        if: ${{ startsWith(github.ref, 'refs/tags/') && matrix.variant == 'msbuild' }}
         shell: pwsh
         run: .\extract_changelog.ps1
 
-      - name: Create Nightly release
-        if: ${{ github.repository == 'rime/weasel' && github.ref == 'refs/heads/master' && matrix.variant == 'msbuild' }}
-        uses: 'marvinpinto/action-automatic-releases@latest'
+      # Auto-generated tag: YYYY.MM.DD.<run_number>, unique for every build
+      - name: Generate release tag
+        id: release_tag
+        if: ${{ !startsWith(github.ref, 'refs/tags/') && matrix.variant == 'msbuild' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/master')) }}
+        shell: bash
+        run: |
+          tag="$(date -u +%Y.%m.%d).${{ github.run_number }}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "generated tag: ${tag}"
+
+      - name: Release (auto tag)
+        if: ${{ steps.release_tag.outputs.tag != '' }}
+        uses: softprops/action-gh-release@v2
         with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          automatic_release_tag: latest
-          prerelease: true
-          title: "Nightly Build"
+          tag_name: ${{ steps.release_tag.outputs.tag }}
+          name: ${{ steps.release_tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
           files: |
             ./output/archives/weasel*.exe
             ./output/archives/debug_symbols.7z
 
       - name: Release (stable)
-        if: ${{ github.repository == 'rime/weasel' && startsWith(github.ref, 'refs/tags/') && matrix.variant == 'msbuild' }}
+        if: ${{ startsWith(github.ref, 'refs/tags/') && matrix.variant == 'msbuild' }}
         uses: softprops/action-gh-release@v2
         with:
           draft: true

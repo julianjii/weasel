@@ -217,6 +217,13 @@ struct UIStyle {
 
   enum LayoutAlignType { ALIGN_BOTTOM = 0, ALIGN_CENTER, ALIGN_TOP };
 
+  // Where the forcibly shown candidate window is anchored when the host
+  // provides no text extent for the composition.
+  enum FallbackPositionType {
+    FALLBACK_POSITION_CARET = 0,  // caret of the host window, if any
+    FALLBACK_POSITION_WINDOW,     // bottom-left corner of the host view
+  };
+
   // font face and font point settings
   std::wstring font_face;
   std::wstring label_font_face;
@@ -232,6 +239,11 @@ struct UIStyle {
   bool paging_on_scroll;
   bool enhanced_position;
   bool click_to_capture;
+  // Ignore the host's "I draw the candidate list myself" answer (pbShow =
+  // FALSE) from ITfUIElementMgr::BeginUIElement() and always create our own
+  // candidate window. Needed by some games that never draw anything.
+  bool force_show_candidate_window;
+  FallbackPositionType fallback_candidate_position;
   HoverType hover_type;
   AntiAliasMode antialias_mode;
   PreeditType preedit_type;
@@ -310,6 +322,8 @@ struct UIStyle {
         paging_on_scroll(false),
         enhanced_position(false),
         click_to_capture(false),
+        force_show_candidate_window(false),
+        fallback_candidate_position(FALLBACK_POSITION_CARET),
         hover_type(NONE),
         antialias_mode(DEFAULT),
         preedit_type(COMPOSITION),
@@ -390,6 +404,8 @@ struct UIStyle {
         current_full_icon != st.current_full_icon ||
         enhanced_position != st.enhanced_position ||
         click_to_capture != st.click_to_capture ||
+        force_show_candidate_window != st.force_show_candidate_window ||
+        fallback_candidate_position != st.fallback_candidate_position ||
         label_text_format != st.label_text_format ||
         min_width != st.min_width || max_width != st.max_width ||
         min_height != st.min_height || max_height != st.max_height ||
@@ -507,6 +523,9 @@ void serialize(Archive& ar, weasel::UIStyle& s, const unsigned int version) {
   ar & s.client_caps;
   ar & s.baseline;
   ar & s.linespacing;
+  // keep new members at the end: the archive is positional
+  ar & s.force_show_candidate_window;
+  ar & s.fallback_candidate_position;
 }
 
 template <typename Archive>

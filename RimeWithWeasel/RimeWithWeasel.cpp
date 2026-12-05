@@ -1194,6 +1194,15 @@ void LoadWeaselUIStyle(RimeConfig* config,
                style.paging_on_scroll);
   _RimeGetBool(config, "style/click_to_capture", initialize,
                style.click_to_capture, true, false);
+  _RimeGetBool(config, "style/force_show_candidate_window", initialize,
+               style.force_show_candidate_window);
+  static constexpr Array<UIStyle::FallbackPositionType, 2> _fallbackPosArr = {
+      {{"caret", UIStyle::FALLBACK_POSITION_CARET},
+       {"window", UIStyle::FALLBACK_POSITION_WINDOW}}};
+  _RimeParseStringOptWithFallback(config, "style/fallback_candidate_position",
+                                  style.fallback_candidate_position,
+                                  _fallbackPosArr,
+                                  style.fallback_candidate_position);
   bool fullscreen = false;
   _RimeGetBool(config, "style/fullscreen", false, fullscreen);
   bool vertical_text = false;

@@ -100,6 +100,10 @@ inline const std::vector<StyleKeyInfo>& GetStyleKeys() {
       {"semi_hilite", {"半高亮", "半高亮", "Semi highlight"}},
       {"hilite", {"高亮", "高亮", "Highlight"}},
   };
+  static const StyleChoice kFallbackPositionChoices[] = {
+      {"caret", {"光标", "游標", "Caret"}},
+      {"window", {"窗口", "視窗", "Window"}},
+  };
 
   static const std::vector<StyleKeyInfo> kKeys = {
       {"style/color_scheme",
@@ -162,6 +166,16 @@ inline const std::vector<StyleKeyInfo>& GetStyleKeys() {
        StyleValueType::Boolean,
        nullptr,
        0},
+      {"style/force_show_candidate_window",
+       {"强制显示候选窗", "強制顯示候選視窗", "Force candidate window"},
+       StyleValueType::Boolean,
+       nullptr,
+       0},
+      {"style/fallback_candidate_position",
+       {"候选窗锚点", "候選視窗錨點", "Candidate anchor"},
+       StyleValueType::Enum,
+       kFallbackPositionChoices,
+       std::size(kFallbackPositionChoices)},
       {"style/enhanced_position",
        {"增强定位", "增強定位", "Enhanced positioning"},
        StyleValueType::Boolean,
